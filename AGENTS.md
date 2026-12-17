@@ -1,0 +1,54 @@
+# RP Shop Cart Recovery: abandoned-checkout reminders for RP Shop (sandboxed JS); requires rp-shop >= 0.10.0
+
+## Files
+- `plugin.js`: wiring; email note filter; activation (tables, HMAC key, import, hourly event) / deactivation (event + queued wake-up removed).
+- `lib/util.js`: EMAIL_RE (same rule as rp-shop util), SESSION_RE, TOKEN_RE/HASH_RE (64 hex), name() (letters only, no web-address look-alikes: names go into emails to the typed address), field/str/int, sqlDate/toMs (UTC), ok/rowsOf, firedBy, json, code(8) (A-Z2-9, rejection-sampled getRandomValues).
+- `lib/store.js`: tables (T), STATUSES, OPEN, ensureAll, withTable (re-create on error, as rp-shop order-notes), settings() {enabled, cutoff}, signKey(rp, make) (option, made only on activation/jobs), OPT names.
+- `lib/capture.js`: action rpshop_checkout_captured (fired_by rp-shop): clean payload, skip if disabled / email hash unsubscribed; this tab's open cart (session + OPEN), else the address's latest cart: open -> continued (one series per address); lost or unsubscribed within 7 days -> nothing new; completed/recovered with order_id > 0 and paid within 24 h (paid_at, else updated) -> nothing new (no reminder after paying); email changed onto another open cart -> merged (this tab's row deleted if no email sent yet); closed rows never reopened (new cart instead); new row queues a wake-up at cutoff+1 min.
+- `lib/restore.js`: filter rpshop_checkout_restore (fired_by rp-shop): sha256(token) -> open cart <= 30 days -> {items, email, first_name, last_name, country, coupon_code (generated, else the shopper's)}.
+- `lib/paid.js`: action rpshop_order_paid (fired_by rp-shop): order meta _rps_session / _billing_email / _order_total -> cart(s) recovered (a reminder was sent) or completed; order_id, order_cents, updated, paid_at.
+- `lib/tick.js`: hook rpshop_cart_recovery_tick: cleanup (coupon.cleanup: expired unused + all older than 30 days, max 200 each per run; carts > 30 days; sent_log > 31 days), active past cutoff -> abandoned, due abandoned -> queue rpshop_cart_recovery_send (unique per cart+template) or lost (no template left + 7 days; sets updated). Both steps run paidOrders once per batch (2 queryPosts: _rps_session, _billing_email; _date_paid >= cart created - 24 h) and close paid carts (recovered/completed, updated + paid_at). Wake-up: every 300 s while active carts exist; else at the earliest abandoned due_at when within the hour (min 60 s); else the hourly event. Batches of 50.
+- `lib/send.js`: queue job rpshop_cart_recovery_send [cartId, templateId] (5 attempts): re-check (enabled, abandoned, not unsubscribed, still the next template), coupon (failure logged, email sent without it), stable restore token, CAS claim in a transaction (emails_sent + next_template unchanged, expect 1, + sent_log row), then sendMail; mail error -> claim undone (dates as sqlDate(toMs(v)) or null, ok() checked; undo failure logged), coupon deleted, throw (retry).
+- `lib/mail.js`: build(tpl, cart, values) -> {subject, html, text}; CartFlows placeholders filled in one pass (values never expanded again); protectUrls/restoreUrls/ksesKeep: URL placeholders ({{cart.checkout_url}}, {{site.url}}) swapped for .invalid stand-ins around kses (used by build, import.js and admin/emails.js save, so href="{{cart.checkout_url}}" survives every kses); values escaped; unknown placeholders removed; button when no {{cart.checkout_url}}; footer unsubscribe link always.
+- `lib/coupon.js`: own-table reminder coupons. create (code(10) A-Z2-9, insert then count by code; clash -> delete ours, retry, max 3), remove (unused row), filter rpshop_coupon_lookup (fired_by rp-shop; code uppercased, /^[A-Z2-9]{10}$/, exact match; cart's email as the only allowed address; usage_limit 1, usage_count used?1:0, individual_use true, source rpshop-cart-recovery; no cart -> null), action rpshop_coupon_used (fired_by rp-shop, source ours; CAS used false -> true + order_id), cleanup.
+- `lib/links.js`: site(), checkoutUrl (origin + cart page if '/', /checkout/... or one-segment path, else /checkout/; + ?rps_restore=), restoreToken (HMAC 'restore:<id>:<created>', stable per cart), unsubSig/unsubUrl (HMAC 'unsub:<email hash>', site url based, no cart needed).
+- `lib/unsubscribe.js`: page GET+POST /rpshop-cart-recovery/unsubscribe?e=<email hash>&t=<sig>.
+- `lib/templates.js`: list (max 10, by position), next(all, from), coupon shape.
+- `lib/import.js`: one-time import (CartFlows tables or 3 defaults), summary in option rpshop_cart_recovery_imported.
+- `lib/status.js`: AI tool rpshop_cart_recovery_status (read, counts only).
+- `lib/admin/page.js` (screen, stats, settings tab), `lib/admin/carts.js`, `lib/admin/emails.js`, `lib/admin/ui.js`.
+
+## Hooks & routes
+- Listens: rpshop_checkout_captured, rpshop_order_paid, rpshop_coupon_used (actions), rpshop_checkout_restore, rpshop_checkout_email_note, rpshop_coupon_lookup (filters); all ignore calls not fired by rp-shop.
+- Own: rpshop_cart_recovery_tick (cron hourly + queued wake-ups, unique 'rpscr-tick-<5-minute slot>', tick.wake()), rpshop_cart_recovery_send (queue, unique 'rpscr-send-<cart>-<tpl>').
+- Page: GET/POST /rpshop-cart-recovery/unsubscribe?e=&t= (GET: confirm button only; POST: own nonce rpscr-unsubscribe + same-site check + signature; 20/10 min/IP; noindex, no-store).
+- Admin: Shop › Cart recovery (rpshop-cart-recovery under rp-shop-orders, manage_woocommerce; ?tab=carts|emails|settings, &tpl=, &status=, &paged=). Test sends 10/h/user.
+- No REST routes. AI tool rpshop_cart_recovery_status (read).
+
+## Data
+- Tables (own): carts (session, email, email_hash, names, country, items json, total_cents, currency, coupon_code, page, status, token_hash, unsub, emails_sent, last_email_at, next_template (template position), created, updated, order_id, order_cents, abandoned_at, due_at, gen_coupon, paid_at), coupons (code, cart_id, email_hash, type percent|fixed_cart, amount_cents, percent, free_shipping, expires, used, order_id, created; indexes code, cart_id, expires, used, created: the table API has no unique index), templates (name, subject, body, delay_minutes, enabled, coupon json, position), unsubscribes (email_hash sha256, created), sent_log (cart_id, template_id, sent_at, coupon_code, coupon_id = coupons.id, coupon_expires). Dates UTC 'YYYY-MM-DD HH:MM:SS'.
+- Read once (tables permission): cartflows_ca_email_templates, cartflows_ca_email_templates_meta.
+- Options: rpshop_cart_recovery_enabled ('1'/'0', default on), rpshop_cart_recovery_cutoff (5..240, default 15), rpshop_cart_recovery_imported (summary), rpshop_cart_recovery_sign (HMAC key).
+- Coupons: own table, one per cart + template with a coupon; unused ones deleted when expired, all after 30 days.
+- Retention: carts and coupons deleted 30 days after creation, sent_log after 31; unsubscribes kept (hash only).
+
+## Permissions
+- content:read (order meta, paid order lookups), tables (old CartFlows templates, read once), mail. No content:write (0.1.0 fix round: coupons moved to the own table). No users/options/admin.
+
+## Decisions
+- Statuses: active, abandoned, recovered (paid after >= 1 reminder), completed (paid without reminder, not counted), lost.
+- One open cart per email address (limits reminder spam when someone types another person's address).
+- Unscoped on purpose: no hooks on page render besides the two rp-shop filters, which only run when rp-shop applies them (checkout render); capture runs only from rp-shop's quote route; paid from rp-shop's payment flow (webhook/queue). A scope could cut those off.
+- Loops kept: tick queues up to 50 jobs per run (one push each); coupon.create at most 3 insert+count tries; status counts 5 fixed statuses. Cleanup: 2 selects + 2 bulk deletes (id in, max 200 each) per run, no per-row calls.
+- No coupon REST (Site Builder's decision): rp-shop's shop_coupon stays out of REST (status publish; REST risked listing every code to visitors). Coupons live here and rp-shop asks through rpshop_coupon_lookup, only for codes it has no post for. Cancel/refund doesn't give a use back.
+- Coupon lookups run on rp-shop's public quote route (60/10 min/IP there): 2 indexed selects, only for 10-char A-Z2-9 codes the shop doesn't have.
+- Known, accepted: anyone can type someone else's address at checkout (as WooCommerce); limits: rp-shop 20 new sessions/h/IP, names without links, one series per address, 7-day block after lost/unsubscribed, unsubscribe in every email. Gmail +tags/dots count as different addresses (one coupon each). A crash between coupon creation and the claim leaves an unlisted published one-use coupon (bound to the shopper's email, expiring).
+- Reminder link target: Referer path from rp-shop limited to '/', /checkout/... or a one-segment page path (avoid sending strangers to arbitrary site paths such as redirects).
+- Signed-in restore: the account email stays in the form (rp-shop keeps saved values), so a coupon generated for a different cart email is refused at checkout. Open question for the owner.
+- Core recurrences are hourly/twicedaily/daily/weekly: 5-minute cadence comes from the self-re-queued tick.
+- sendMail takes no headers: no List-Unsubscribe header; the footer link is always present.
+
+## Changelog
+- 0.1.2: every cart, sent-log and coupon write passes affectsPages:false / affects_pages:false (transactions in capture, tick, send, paid had none and emptied the whole page cache on visitor quotes, scheduler runs and each reminder). Rule: this plugin's rows never show on public pages, so no write of it may empty the page cache (admin template saves and the one-time import may).
+- 0.1.1: live test: a captured cart stayed active past the cutoff (wake-up job likely refused: queued inside rp-shop's quote action, so it may carry fired_by rp-shop). tick and the send job now also accept rp-shop, log refusals, and tick logs counts when it changes carts or checkouts are open. Lost wake-ups are logged; the hourly event is re-created when missing (end of each tick, opening the admin screen). The send job also refuses to send before the template's delay. Accepted: ensureHourly is check-then-create, so a tick and an admin load at the same instant may make two hourly events (extra load only; sends are claimed once; deactivation clears all). The 5-minute 'checkouts open' info line is kept while the scheduler is being verified live; drop it once confirmed.
+- 0.1.0: first version. Fix round (no version bump): coupons in own table via rp-shop's rpshop_coupon_lookup/rpshop_coupon_used (no content:write); no new cart within 24 h of paying, paid check window cart created - 24 h, paid_at column, recovered stats by paid_at; URL placeholders survive kses on import and admin save; lost sets updated; undo writes sqlDate dates and checks ok(); due() closes paid carts; wake-up planning by active carts / next due_at.
