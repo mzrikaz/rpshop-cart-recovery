@@ -1,6 +1,6 @@
 {
   "name": "RP Shop Cart Recovery",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Emails shoppers who start checkout but don't pay, with a link that restores their order.",
   "author": "Witsberry Ltd",
   "author_uri": "https://witsberry.com",
