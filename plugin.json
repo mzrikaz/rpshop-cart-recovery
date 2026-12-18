@@ -1,7 +1,7 @@
 {
   "name": "RP Shop Cart Recovery",
-  "version": "0.1.4",
-  "description": "Emails shoppers who start checkout but don't pay, with a link that restores their order.",
+  "version": "0.1.5",
+  "description": "A RustPress plugin for abandoned cart emails: reminds RP Shop shoppers who start checkout but don't pay, with a link that restores their order.",
   "author": "Witsberry Ltd",
   "author_uri": "https://witsberry.com",
   "plugin_uri": "https://witsberry.com",
